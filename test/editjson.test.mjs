@@ -15,8 +15,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { dshHome } from './helpers/profile.mjs';
 
-const realHome = join(process.env.USERPROFILE, '.dsh');
 const { apply } = await import('../lib/index.js');
 
 /**
@@ -30,7 +30,7 @@ function boot(initialPatch) {
   const patchPath = join(profileDir, 'cordis.patch.yml');
   writeFileSync(patchPath, initialPatch);
   // `js-yaml` comes from the profile, not this package.
-  symlinkSync(join(realHome, 'profiles', 'node_modules'), join(home, 'profiles', 'node_modules'), 'junction');
+  symlinkSync(join(dshHome, 'profiles', 'node_modules'), join(home, 'profiles', 'node_modules'), 'junction');
   const previousHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
 

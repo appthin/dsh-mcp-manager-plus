@@ -129,7 +129,7 @@ function loadClientBundle(options = {}) {
     confirm: () => true,
   };
 
-  const source = readFileSync(bundlePath, 'utf8');
+  const source = options.source ?? readFileSync(bundlePath, 'utf8');
   // The bundle is a script that calls window.__ModuleLoader__.load(...).
   const run = new Function(
     'window',
@@ -607,6 +607,27 @@ test('the row never labels a user-managed server "config file"', () => {
     /server\.source === 'user'\s*[\s\S]{0,80}?:\s*h\('span', \{ className: 'mcpmp-tag' \}, sourceLabel\)/,
     'non-user rows must still carry their source tag',
   );
+});
+
+test('global rows show their source and disable the switch while bundle rows remain toggleable', () => {
+  // Expose the real components only in this test, as in tools/preview-row.mjs.
+  const source = readFileSync(bundlePath, 'utf8').replace(
+    'return module.exports;',
+    'return { ...module.exports, ServerCard, Switch, makeT };',
+  );
+  const { ServerCard, Switch, makeT } = loadClientBundle({ source }).exports;
+  const flatten = (node) => [node, ...(node.children ?? []).flatMap(flatten)];
+  for (const [origin, locale, label, disabled] of [
+    ['global', 'zh', '全局配置', true],
+    ['global', 'en', 'Global configuration', true],
+    ['bundle', 'zh', '部署内置', false],
+  ]) {
+    const server = { id: 'mcp-dbx', serverName: 'dbx', source: 'bundle', origin, enabled: true };
+    const nodes = flatten(ServerCard({ server, t: makeT(locale), busy: false }));
+    assert.ok(nodes.some((node) => node.props?.className === 'mcpmp-tag' && node.children.includes(label)), label);
+    const toggle = nodes.find((node) => node.type === Switch);
+    assert.equal(Switch(toggle.props).props.disabled, disabled, label);
+  }
 });
 
 test('the card does not clip the tooltip, and keeps its rounded corners without it', () => {

@@ -11,15 +11,13 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveEntryYaml, yamlResolutionAnchors } from '../lib/yaml.js';
+import { profileRequire } from './helpers/profile.mjs';
 
-const dshHome = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '', '.dsh');
-const profileRequire = createRequire(join(dshHome, 'profiles', 'web', 'package.json'));
 const yaml = profileRequire('js-yaml');
 const yamlPath = profileRequire.resolve('js-yaml');
 
@@ -73,6 +71,7 @@ async function boot(seed = SEED, options = {}) {
 
   const ctx = {
     get(name) {
+      if (Object.hasOwn(services, name)) return services[name];
       if (name === 'tools') {
         return {
           schemas: () => toolSchemas,
@@ -85,7 +84,6 @@ async function boot(seed = SEED, options = {}) {
           },
         };
       }
-      if (Object.hasOwn(services, name)) return services[name];
       if (name === 'loader') {
         if (options.includeEntry === null) return undefined;
         return {
@@ -783,8 +781,178 @@ function dbxEntry(fiber) {
   };
 }
 
-// Restarting a row in place is the one place this plugin touches loader
-// internals, and the API for it changed under the plugin: dsh 0.1.6-alpha.1
+const serverPackage = '@deepseek-ai/dsh-mcp-manager/server';
+const alpha = join(tmpdir(), 'work', 'alpha');
+const beta = join(tmpdir(), 'work', 'beta');
+const rcServices = {
+  mcpManager: { list: () => [] },
+  pluginPackages: { packageOf: () => ({ manifest: { exports: { './server': './lib/server-row.js' } } }) },
+};
+
+test('home MCP rows ignore stale profile toggles but still support restart and binding', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mcp-manager-home-'));
+  const globalPatch = join(home, 'cordis.patch.yml');
+  writeFileSync(globalPatch, SEED);
+  const profilePatch = '- id: mcp-dbx\n  disabled: true\n';
+  let restarts = 0;
+  const entry = dbxEntry({ state: 2, restart: () => { restarts++; } });
+  const app = await boot(profilePatch, {
+    services: { profileContext: { home } },
+    loaderEntries: [entry],
+    tools: [{ name: 'mcp__dbx__ping' }],
+  });
+  try {
+    const { body } = await app.request('GET', '/servers');
+    const [server] = body.servers;
+    assert.equal(server.origin, 'global');
+    assert.equal(server.enabled, true);
+    assert.equal(server.live.toolCount, 1);
+    assert.equal(server.editable, false);
+    assert.equal(server.removable, false);
+    const toggle = await app.request('POST', '/toggle', { id: server.id, enabled: false });
+    assert.equal(toggle.status, 400);
+    assert.match(toggle.body.error, /全局/);
+    assert.equal((await app.request('POST', '/restart', { id: server.id })).status, 200);
+    assert.equal(restarts, 1);
+    const bound = await app.request('POST', '/bind', { serverName: 'dbx', paths: [alpha] });
+    assert.deepEqual(bound.body.state.servers[0].binding.paths, [alpha]);
+    entry.disabled = true;
+    const [disabled] = (await app.request('POST', '/refresh', {})).body.servers;
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.live.mounted, false);
+    assert.equal(app.read(), profilePatch);
+    assert.equal(readFileSync(globalPatch, 'utf8'), SEED);
+  } finally {
+    app.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('DSH 0.3 lists getAll tools and restricts the same names outside the bound project', async () => {
+  const tools = {
+    getAll: () => [
+      { name: 'mcp__dbx__ping', description: 'Ping' },
+      { name: 'mcp__other__query' },
+    ],
+  };
+  const app = await boot(SEED, { services: { tools } });
+  try {
+    const { body } = await app.request('POST', '/bind', { serverName: 'dbx', paths: [alpha] });
+    assert.deepEqual(body.state.servers[0].live.tools, [
+      { name: 'ping', fullName: 'mcp__dbx__ping', description: 'Ping' },
+    ]);
+    const agent = fakeAgent(beta);
+    await app.emit('agent/created', { agent });
+    assert.deepEqual(agent.restrictions, [{ deny: ['mcp__dbx__ping'] }]);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('DSH 0.3 writes new server rows and converts only the edited legacy row', async () => {
+  const app = await boot(SEED, { services: rcServices });
+  try {
+    const added = await app.request('POST', '/import', {
+      json: { mcpServers: { remote: { url: 'https://example.test/mcp' } } },
+    });
+    assert.equal(added.status, 200);
+    assert.deepEqual(added.body.state.servers.map((s) => s.serverName), ['dbx', 'remote']);
+    assert.ok(app.read().startsWith(SEED));
+    assert.equal(app.parse()[1].insert[0].name, serverPackage);
+    await app.request('POST', '/toggle', { id: 'mcp-dbx', enabled: false });
+    assert.ok(app.read().startsWith(SEED));
+    const edit = await app.request('POST', '/save', {
+      originalName: 'dbx', serverName: 'renamed', command: 'node',
+    });
+    assert.equal(edit.status, 200);
+    assert.equal(edit.body.id, 'mcp-dbx');
+    assert.equal(edit.body.state.servers.find((s) => s.serverName === 'renamed').enabled, false);
+    const migrated = app.parse()[0].insert[0];
+    assert.equal(migrated.name, serverPackage);
+    assert.equal(migrated.config.env.DBX_API_TOKEN, 's3cret');
+    const removed = await app.request('POST', '/remove', { id: 'mcp-dbx' });
+    assert.equal(removed.status, 200);
+    assert.equal(app.parse().length, 1);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('a disabled standalone server can be enabled without rewriting its inserted row', async () => {
+  const seed = SEED.replace('@deepseek-ai/dsh-mcp-client', serverPackage)
+    .replace('      config:', '      disabled: true\n      config:');
+  const app = await boot(seed, { services: rcServices });
+  try {
+    const listing = await app.request('GET', '/servers');
+    assert.equal(listing.body.servers[0].enabled, false);
+    const on = await app.request('POST', '/toggle', { id: 'mcp-dbx', enabled: true });
+    assert.equal(on.body.state.servers[0].enabled, true);
+    assert.ok(app.read().startsWith(seed));
+    assert.deepEqual(app.parse()[1], { id: 'mcp-dbx', disabled: false });
+    const off = await app.request('POST', '/toggle', { id: 'mcp-dbx', enabled: false });
+    assert.equal(off.body.state.servers[0].enabled, false);
+    assert.equal(app.read(), seed);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('saving a live legacy row stops its old module for hot reload under the same ID', async () => {
+  const entry = dbxEntry({ state: 2 });
+  const updates = [];
+  entry.update = async options => updates.push(options);
+  const app = await boot(SEED, { loaderEntries: [entry], services: { ...rcServices, hmr: {} } });
+  try {
+    const result = await app.request('POST', '/import', {
+      originalName: 'dbx', json: { mcpServers: { dbx: { command: 'node' } } },
+    });
+    assert.equal(result.status, 200);
+    assert.deepEqual(updates, [{ disabled: true }]);
+    const saved = app.parse()[0].insert[0];
+    assert.equal(saved.name, serverPackage);
+    assert.equal(saved.id, entry.options.id);
+    assert.equal(result.body.state.servers[0].enabled, true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('hosts with a manager but no standalone server export keep direct client rows', async () => {
+  const services = { ...rcServices, pluginPackages: { packageOf: () => ({ manifest: { exports: {} } }) } };
+  const app = await boot('[]\n', { services });
+  try {
+    const result = await app.request('POST', '/save', { serverName: 'legacy', command: 'node' });
+    assert.equal(result.status, 200);
+    assert.equal(app.parse()[0].insert[0].name, '@deepseek-ai/dsh-mcp-client');
+  } finally {
+    app.dispose();
+  }
+});
+
+test('managed rows use the manager for connection status and restart', async () => {
+  const entry = dbxEntry({ state: 2 });
+  entry.options.name = serverPackage;
+  const calls = [];
+  const status = { state: 'failed', reason: 'gave-up', lastError: 'connection lost' };
+  const mcpManager = {
+    list: () => [{ name: 'dbx', configured: true, status }],
+    restart: async name => calls.push(name),
+  };
+  const app = await boot(SEED.replace('dsh-mcp-client', 'dsh-mcp-manager/server'), {
+    loaderEntries: [entry], services: { mcpManager },
+  });
+  try {
+    const result = await app.request('GET', '/servers');
+    assert.deepEqual(result.body.servers[0].live.connection, status);
+    const restarted = await app.request('POST', '/restart', { id: 'mcp-dbx' });
+    assert.equal(restarted.status, 200);
+    assert.deepEqual(calls, ['dbx']);
+  } finally {
+    app.dispose();
+  }
+});
+
+// The API for restarting a direct client row changed: dsh 0.1.6-alpha.1
 // shipped cordis-plugin-loader 1.0.3 with a private `entry._dispose()`, while
 // 0.2.0-rc.2 ships 1.0.5, which dropped it for the public `fiber.restart()`.
 // These three tests pin both generations so an upgrade cannot silently turn
@@ -962,19 +1130,19 @@ test('binding a server to a project directory persists, and clearing it restores
   try {
     const bound = await app.request('POST', '/bind', {
       serverName: 'dbx',
-      paths: ['E:\\work\\alpha'],
+      paths: [alpha],
     });
     assert.equal(bound.status, 200, JSON.stringify(bound.body));
     assert.equal(bound.body.ok, true);
     assert.equal(bound.body.action, 'bound');
-    assert.deepEqual(bound.body.paths, ['E:\\work\\alpha']);
+    assert.deepEqual(bound.body.paths, [alpha]);
     assert.deepEqual(bound.body.state.servers[0].binding, {
-      paths: ['E:\\work\\alpha'],
+      paths: [alpha],
       restricted: true,
     });
     assert.deepEqual(JSON.parse(readFileSync(bindingsPath(app.dir), 'utf8')), {
       version: 1,
-      servers: { dbx: { paths: ['E:\\work\\alpha'] } },
+      servers: { dbx: { paths: [alpha] } },
     });
     assert.equal(app.read(), SEED, 'the patch layer must stay byte-for-byte untouched');
 
@@ -993,10 +1161,10 @@ test('a repeated path and a trailing separator are folded into one binding', asy
   try {
     const { status, body } = await app.request('POST', '/bind', {
       serverName: 'dbx',
-      paths: ['E:\\work\\alpha', 'E:\\work\\alpha\\'],
+      paths: [alpha, alpha + sep],
     });
     assert.equal(status, 200);
-    assert.deepEqual(body.paths, ['E:\\work\\alpha']);
+    assert.deepEqual(body.paths, [alpha]);
   } finally {
     app.dispose();
   }
@@ -1022,7 +1190,7 @@ test('binding an unknown server name is refused', async () => {
   try {
     const { status, body } = await app.request('POST', '/bind', {
       serverName: 'nope',
-      paths: ['E:\\work\\alpha'],
+      paths: [alpha],
     });
     assert.equal(status, 400);
     assert.match(body.error, /nope/u);
@@ -1035,27 +1203,27 @@ test('binding an unknown server name is refused', async () => {
 test('the binding guard denies a bound tool from a session outside its projects', async () => {
   const app = await boot(SEED, { tools: [{ name: 'mcp__dbx__query' }, { name: 'mcp__dbx__tables' }] });
   try {
-    await app.request('POST', '/bind', { serverName: 'dbx', paths: ['E:\\work\\alpha'] });
+    await app.request('POST', '/bind', { serverName: 'dbx', paths: [alpha] });
     assert.equal(app.guards.length, 1, 'exactly one guard enforces every binding');
     const guard = app.guards[0];
 
-    const denied = guard({ name: 'mcp__dbx__query', agent: fakeAgent('E:\\work\\beta') });
+    const denied = guard({ name: 'mcp__dbx__query', agent: fakeAgent(beta) });
     assert.match(denied, /项目绑定/u);
-    assert.match(denied, /E:\\work\\alpha/u, 'the denial names the bound project');
+    assert.ok(denied.includes(alpha), 'the denial names the bound project');
     assert.match(denied, /Project binding/u, 'the denial carries an English half too');
 
     assert.equal(
-      guard({ name: 'mcp__dbx__query', agent: fakeAgent('E:\\work\\alpha') }),
+      guard({ name: 'mcp__dbx__query', agent: fakeAgent(alpha) }),
       undefined,
       'the bound project itself is allowed',
     );
     assert.equal(
-      guard({ name: 'mcp__dbx__query', agent: fakeAgent('E:\\Work\\Alpha\\nested') }),
+      guard({ name: 'mcp__dbx__query', agent: fakeAgent(join(process.platform === 'win32' ? alpha.toUpperCase() : alpha, 'nested')) }),
       undefined,
       'a subdirectory is allowed, and path comparison is case-insensitive on Windows',
     );
     assert.match(
-      guard({ name: 'mcp__dbx__query', agent: fakeAgent('E:\\work\\alphabeta') }),
+      guard({ name: 'mcp__dbx__query', agent: fakeAgent(alpha + 'beta') }),
       /项目绑定/u,
       'a sibling that merely shares a name prefix must not be treated as inside',
     );
@@ -1067,9 +1235,9 @@ test('the binding guard denies a bound tool from a session outside its projects'
 test('the binding guard leaves unbound servers and non-MCP tools alone', async () => {
   const app = await boot(SEED, { tools: [{ name: 'mcp__dbx__query' }] });
   try {
-    await app.request('POST', '/bind', { serverName: 'dbx', paths: ['E:\\work\\alpha'] });
+    await app.request('POST', '/bind', { serverName: 'dbx', paths: [alpha] });
     const guard = app.guards[0];
-    const outside = fakeAgent('E:\\work\\beta');
+    const outside = fakeAgent(beta);
 
     assert.equal(guard({ name: 'mcp__other__query', agent: outside }), undefined);
     assert.equal(guard({ name: 'read_file', agent: outside }), undefined);
@@ -1095,8 +1263,8 @@ test('a server with several underscores in its name is denied by its full namesp
 `;
   const app = await boot(seed, { tools: [{ name: 'mcp__my_server__do_it' }] });
   try {
-    await app.request('POST', '/bind', { serverName: 'my_server', paths: ['E:\\work\\alpha'] });
-    const denied = app.guards[0]({ name: 'mcp__my_server__do_it', agent: fakeAgent('E:\\work\\beta') });
+    await app.request('POST', '/bind', { serverName: 'my_server', paths: [alpha] });
+    const denied = app.guards[0]({ name: 'mcp__my_server__do_it', agent: fakeAgent(beta) });
     assert.match(denied, /my_server/u, 'the namespace splits at the LAST "__", not the first');
   } finally {
     app.dispose();
@@ -1106,18 +1274,18 @@ test('a server with several underscores in its name is denied by its full namesp
 test('an agent outside the project has the bound tools restricted in its own scope', async () => {
   const app = await boot(SEED, { tools: [{ name: 'mcp__dbx__query' }, { name: 'mcp__dbx__tables' }] });
   try {
-    await app.request('POST', '/bind', { serverName: 'dbx', paths: ['E:\\work\\alpha'] });
+    await app.request('POST', '/bind', { serverName: 'dbx', paths: [alpha] });
     assert.equal(app.listeners.get('agent/created').length, 1);
     assert.equal(app.listeners.get('agent/pre-step').length, 1);
 
-    const outside = fakeAgent('E:\\work\\beta');
+    const outside = fakeAgent(beta);
     await app.emit('agent/created', { agent: outside, source: 'startup' });
     assert.deepEqual(outside.restrictions, [{ deny: ['mcp__dbx__query', 'mcp__dbx__tables'] }]);
 
     await app.emit('agent/pre-step', { agent: outside, next: () => Promise.resolve() });
     assert.equal(outside.restrictions.length, 1, 'an unchanged binding must not re-restrict every step');
 
-    const inside = fakeAgent('E:\\work\\alpha\\sub');
+    const inside = fakeAgent(join(alpha, 'sub'));
     await app.emit('agent/created', { agent: inside, source: 'startup' });
     assert.deepEqual(inside.restrictions, [], 'a session inside the project keeps the tools');
   } finally {
@@ -1128,7 +1296,7 @@ test('an agent outside the project has the bound tools restricted in its own sco
 test('an unbound server never restricts any agent', async () => {
   const app = await boot(SEED, { tools: [{ name: 'mcp__dbx__query' }] });
   try {
-    const agent = fakeAgent('E:\\work\\beta');
+    const agent = fakeAgent(beta);
     await app.emit('agent/created', { agent, source: 'startup' });
     assert.deepEqual(agent.restrictions, []);
   } finally {
@@ -1137,19 +1305,19 @@ test('an unbound server never restricts any agent', async () => {
 });
 
 test('editing a binding re-syncs the agents that are already running', async () => {
-  const live = fakeAgent('E:\\work\\beta');
+  const live = fakeAgent(beta);
   const app = await boot(SEED, {
     tools: [{ name: 'mcp__dbx__query' }],
     services: { agents: { list: () => [live] } },
   });
   try {
-    await app.request('POST', '/bind', { serverName: 'dbx', paths: ['E:\\work\\alpha'] });
+    await app.request('POST', '/bind', { serverName: 'dbx', paths: [alpha] });
     assert.deepEqual(live.restrictions, [{ deny: ['mcp__dbx__query'] }]);
     assert.deepEqual(live.lifted, []);
 
     // The live session moved to the bound project: the old restriction is
     // withdrawn rather than a second one stacked on top of it.
-    await app.request('POST', '/bind', { serverName: 'dbx', paths: ['E:\\work\\beta'] });
+    await app.request('POST', '/bind', { serverName: 'dbx', paths: [beta] });
     assert.deepEqual(live.restrictions, [{ deny: ['mcp__dbx__query'] }], 'no new restriction is needed');
     assert.deepEqual(live.lifted, [{ deny: ['mcp__dbx__query'] }], 'the old restriction is withdrawn');
   } finally {
@@ -1173,7 +1341,7 @@ test('a damaged binding file reads as "no bindings" instead of breaking the page
 test('an agent whose directory cannot be determined is left alone, like the guard does', async () => {
   const app = await boot(SEED, { tools: [{ name: 'mcp__dbx__query' }] });
   try {
-    await app.request('POST', '/bind', { serverName: 'dbx', paths: ['E:\\work\\alpha'] });
+    await app.request('POST', '/bind', { serverName: 'dbx', paths: [alpha] });
 
     // No session at all, and a session with an empty directory: both fail open,
     // so the guard must allow the call AND the tools must stay visible.

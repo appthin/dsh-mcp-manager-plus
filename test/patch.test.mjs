@@ -8,10 +8,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { profileRequire } from './helpers/profile.mjs';
 import {
   MCP_CLIENT_PACKAGE,
   appendBlock,
@@ -39,8 +39,6 @@ const here = dirname(fileURLToPath(import.meta.url));
  * profile, which is where the loader's own include plugin resolves it. A
  * `DSH_HOME` override (or the default `~/.dsh`) is the same search anchor.
  */
-const dshHome = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '', '.dsh');
-const profileRequire = createRequire(join(dshHome, 'profiles', 'web', 'package.json'));
 const yaml = profileRequire('js-yaml');
 
 /** The entry-list dialect: `!!js` scalars become expression nodes. */

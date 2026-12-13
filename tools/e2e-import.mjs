@@ -9,11 +9,9 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { dshHome } from '../test/helpers/profile.mjs';
 
 const { apply, name, inject } = await import('../lib/index.js');
-
-const realHome = process.env.USERPROFILE ? join(process.env.USERPROFILE, '.dsh') : null;
-if (realHome === null) throw new Error('USERPROFILE is not set; cannot locate the profile that ships js-yaml');
 
 const home = mkdtempSync(join(tmpdir(), 'mcpmp-e2e-'));
 const profileDir = join(home, 'profiles', 'web');
@@ -24,7 +22,7 @@ writeFileSync(patchPath, '[]\n');
 // so the scratch profile needs a packages directory that can resolve it. A
 // plain directory symlink is enough — the resolver walks up from the anchor.
 try {
-  symlinkSync(join(realHome, 'profiles', 'node_modules'), join(home, 'profiles', 'node_modules'), 'junction');
+  symlinkSync(join(dshHome, 'profiles', 'node_modules'), join(home, 'profiles', 'node_modules'), 'junction');
 } catch (error) {
   throw new Error(`could not link the real profile's node_modules for js-yaml: ${error.message}`);
 }

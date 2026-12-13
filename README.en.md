@@ -47,8 +47,8 @@ paste a whole replacement block, and renaming is just changing the name.
 
 ## Installation
 
-**Requirements:** DSH >= 0.1.6-alpha.1 and < 0.3.0 (tested on 0.1.6-alpha.1, 0.2.0-rc.2 and 0.2.2-rc.1).
-DSH itself needs Node.js >= 24.2.0 and Git >= 2.31.0.
+The plugin supports **DSH 0.3.0-rc.1** and retains its previous 0.1.x and 0.2.x version ranges.
+DSH 0.3.0-rc.1 requires Node.js `^24.22.3 || >=26.13.1`.
 
 ### Option 1: one-click install from the plugin market
 
@@ -106,7 +106,7 @@ profile patch layer — that is your configuration data and will not be deleted.
 | --- | --- |
 | List | Shows the MCP servers from the config file |
 | Expand | Open a row to see every tool the server registers with the model, with descriptions |
-| Enable / disable | Writes a `disabled` override into the patch layer; takes effect hot in ~1 s, no dsh restart |
+| Enable / disable | Writes a `disabled` override into the patch layer. The host applies it on hot reload. |
 | Edit | Two switchable modes: **form** (field by field) or **JSON** (one large textarea), see below |
 | Restart | Destroys and re-initializes the server's connection in place (config unchanged); for recovering from dropped connections |
 | Delete | Removes the server and all of its override rows from the config file |
@@ -143,7 +143,7 @@ bottom:
   row could claim "Connected · 0 tools"
   ([#6](https://github.com/appthin/dsh-mcp-manager-plus/issues/6)). The order is
   now:
-  1. use the connection state from `dsh-mcp-client` when it can be read:
+  1. use `mcpManager.list()` for standalone manager rows and the `dsh-mcp-client` status for legacy rows when available.
      `failed` → Failed, `closed` → Disconnected, `connecting` / `reconnecting` →
      Connecting / Reconnecting, `waiting-credentials` → Missing credentials,
      `connected` → Connected;
@@ -241,18 +241,28 @@ and listed with its reason, so one bad block does not waste the whole paste.
 
 ## Where the config lives
 
-The plugin's single source of truth is the current profile's user patch layer:
+The plugin saves MCP server configuration changes in the current profile's patch file.
 
 ```
 $DSH_HOME/profiles/<profile>/cordis.patch.yml
 ```
 
-Adding an MCP server appends one loader patch entry to that file:
+Servers inserted by `$DSH_HOME/cordis.patch.yml` carry the “Global configuration” label.
+DSH applies this layer after the profile, so the switch is disabled for these rows.
+You can still inspect tools, restart enabled servers and set project bindings.
+The plugin never writes to the global configuration file.
+
+DSH 0.3.0-rc.1 loads existing `@deepseek-ai/dsh-mcp-client` rows without a new import.
+It does not expose handshake status for those rows, so a mounted legacy server with zero tools
+shows “May be disconnected”. Adding a server or saving an edit writes a standalone manager row
+for that server, keeping its existing ID and enable/disable overrides. Viewing, toggling,
+restarting and binding leave the row format unchanged. Older hosts without standalone manager
+rows continue to use the original format.
 
 ```yaml
 - insert:
     - id: mcp-github
-      name: '@deepseek-ai/dsh-mcp-client'
+      name: '@deepseek-ai/dsh-mcp-manager/server'
       config:
         serverName: github
         transport: stdio
@@ -269,11 +279,9 @@ Disabling writes a sibling override row instead:
   disabled: true
 ```
 
-Because the profile runs with `patchReload: live`, the loader re-orchestrates
-the plugin tree within about a second of each save, so config changes are both
-**persistent and hot-effective** — the plugin never mutates the running loader
-tree; it only writes the file, then the browser briefly polls to observe the
-converged state.
+Profiles with hot reload apply saved changes automatically. When converting a running legacy
+row, the plugin stops its old instance so DSH can load the new module under the same ID.
+The browser briefly polls for the updated connection state and tool list.
 
 ## Project binding
 
@@ -360,7 +368,7 @@ Deliberate limits, so you know what you are getting:
 ## Development
 
 ```sh
-node test/run.mjs          # all eight suites (149 assertions)
+node test/run.mjs          # all eight suites
 ```
 
 | Suite | Coverage |

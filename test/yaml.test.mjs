@@ -14,7 +14,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { dshHome } from './helpers/profile.mjs';
 import {
   adaptYamlModule,
   buildEntrySchema,
@@ -22,8 +22,6 @@ import {
   yamlResolutionAnchors,
 } from '../lib/yaml.js';
 import { emitInsertBlock, parseItem, readDocument, validateDocument } from '../lib/patch.js';
-
-const dshHome = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '', '.dsh');
 
 /**
  * The `js-yaml` this machine reaches through the plugin's own resolution —

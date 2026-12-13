@@ -38,7 +38,7 @@ MCP 服务器管理插件：在 DeepSeek Harness 设置界面的左侧边栏新�
 
 ## 安装说明
 
-**版本要求：** DSH >= 0.1.6-alpha.1 且 < 0.3.0（已在 0.1.6-alpha.1、0.2.0-rc.2 与 0.2.2-rc.1 上测试）。DSH 自身依赖 Node.js >= 24.2.0 与 Git >= 2.31.0。
+本插件支持 **DSH 0.3.0-rc.1**，并保留原有的 0.1.x 和 0.2.x 兼容范围。0.3.0-rc.1 需要 Node.js `^24.22.3 || >=26.13.1`。
 
 ### 方式一：插件市场一键安装
 
@@ -88,7 +88,7 @@ MCP 服务器行会原样保留——它们是你的配置数据，不会被连�
 | --- | --- |
 | 列表 | 展示配置文件中的 MCP 服务器 |
 | 展开 | 点开一行查看该服务器当前注册到模型的所有工具及其描述 |
-| 启用 / 停用 | 写入补丁层的 `disabled` 覆盖，约 1 秒内热生效，无需重启 dsh |
+| 启用 / 停用 | 写入补丁层的 `disabled` 覆盖，热加载后生效，无需重启 dsh |
 | 编辑 | 两种模式可随时切换：**表单**（逐字段）或 **JSON**（大输入框），见下节 |
 | 重启 | 就地销毁并重新初始化该服务器的连接（配置不变），用于连接中断后恢复 |
 | 删除 | 从配置文件中移除该服务器及其所有覆盖行 |
@@ -117,7 +117,7 @@ MCP 服务器行会原样保留——它们是你的配置数据，不会被连�
   握手失败、鉴权失败都发生在条目加载之后，条目本身一直是 `active`，所以
   只按条目判断会出现「已连接 · 0 个工具」这种自相矛盾的行（
   [#6](https://github.com/appthin/dsh-mcp-manager-plus/issues/6)）。现在的取值顺序是：
-  1. 能读到 `dsh-mcp-client` 的连接状态就用它：`failed` → 连接失败、
+  1. 新版独立条目从 `mcpManager.list()` 读取状态，旧条目在宿主提供时读取 `dsh-mcp-client` 的状态。`failed` → 连接失败、
      `closed` → 已断开、`connecting` / `reconnecting` → 连接中 / 重连中、
      `waiting-credentials` → 缺少凭据、`connected` → 已连接；
   2. 读不到时，**已启用、已挂载、但工具数为 0** 的行降级为「可能未连接」
@@ -194,18 +194,25 @@ MCP 服务器行会原样保留——它们是你的配置数据，不会被连�
 
 ## 配置写在哪里
 
-插件的「唯一真相」是当前 profile 的用户补丁层：
+插件将 MCP 服务器的配置改动保存到当前 profile 的用户补丁文件。
 
 ```
 $DSH_HOME/profiles/<profile>/cordis.patch.yml
 ```
 
-新增一个 MCP 服务器就是向该文件追加一行 loader patch entry：
+由 `$DSH_HOME/cordis.patch.yml` 加载的服务器标为「全局配置」。DSH 在 profile 之后应用
+全局配置，因此这些条目的启停开关不可用。仍可查看工具、重启已启用的服务和设置项目绑定。
+插件不会写入全局配置文件。
+
+DSH 0.3.0-rc.1 可直接加载旧的 `@deepseek-ai/dsh-mcp-client` 条目，无需重新导入。
+旧条目没有公开的握手状态，已挂载但没有工具时显示「可能未连接」。
+新增或编辑保存时，插件会为该服务器写入新版独立条目，保留原有行 ID 和启停覆盖。
+查看、启停、重启和项目绑定都不会转换旧条目。不支持新版独立条目的旧宿主继续使用原格式。
 
 ```yaml
 - insert:
     - id: mcp-github
-      name: '@deepseek-ai/dsh-mcp-client'
+      name: '@deepseek-ai/dsh-mcp-manager/server'
       config:
         serverName: github
         transport: stdio
@@ -222,9 +229,8 @@ $DSH_HOME/profiles/<profile>/cordis.patch.yml
   disabled: true
 ```
 
-因为 profile 使用 `patchReload: live`，保存后 loader 会在约 1 秒内重新编排插件树，
-所以配置改动**既是持久化的，也是热生效的** —— 插件本身不改动运行中的 loader 树，
-只写文件，然后由浏览器端短暂轮询观察收敛后的实际状态。
+启用热加载的 profile 会自动应用保存的配置。转换正在运行的旧条目时，插件会先停掉
+该条目的旧实例，让 DSH 用同一行 ID 加载新模块。浏览器会短暂轮询连接状态和工具列表。
 
 ## 项目绑定
 
@@ -290,7 +296,7 @@ MCP 连接；而绑定只是本插件的数据，改完在运行中的进程里�
 ## 开发
 
 ```sh
-node test/run.mjs          # 全部八个测试套件（共 149 项）
+node test/run.mjs          # 全部八个测试套件
 ```
 
 | 套件 | 覆盖范围 |

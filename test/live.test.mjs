@@ -16,9 +16,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { composeProfile, dshHome, profileDir } from './helpers/profile.mjs';
 
-const dshHome = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '', '.dsh');
-const profileDir = join(dshHome, 'profiles', 'web');
 const patchPath = join(profileDir, 'cordis.patch.yml');
 
 const hasProfile = existsSync(join(profileDir, 'package.json'));
@@ -134,7 +133,8 @@ test('the real profile is reachable and its patch file parses', { skip: !hasProf
 test('the servers this machine configured are all visible, with secrets masked', { skip: !hasProfile }, async () => {
   const request = await bootReal([
     { options: { id: 'include', name: 'cordis:include', config: { path: join(profileDir, 'cordis.yml') } } },
-  ]);
+    ...composeProfile().map((options) => ({ options, disabled: options.disabled === true })),
+  ], { profileContext: { home: dshHome } });
   const { body } = await request('GET', '/servers');
   assert.ok(body.servers.length > 0, 'this profile has at least one MCP server configured');
 
