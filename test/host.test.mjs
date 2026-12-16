@@ -784,10 +784,10 @@ function dbxEntry(fiber) {
 }
 
 // Restarting a row in place is the one place this plugin touches loader
-// internals, and the API for it changed under the plugin: dsh 0.1.6-alpha.1
+// internals, and the API for it changed under the plugin: older dsh builds
 // shipped cordis-plugin-loader 1.0.3 with a private `entry._dispose()`, while
 // 0.2.0-rc.2 ships 1.0.5, which dropped it for the public `fiber.restart()`.
-// These three tests pin both generations so an upgrade cannot silently turn
+// These three tests pin both generations so a change cannot silently turn
 // "restart" back into "unsupported".
 
 test('restart re-applies the row through fiber.restart() on the newer loader', async () => {
@@ -1208,3 +1208,351 @@ test('every declared effect unwinds, including the binding guard and listeners',
   }
 });
 
+//
+// ── cross-version tool-surface coverage ──────────────────────────────────────
+//
+// `ctx.tools` gained `getAll()` and lost `schemas()` across the 0.3 line. The
+// plugin advertises an `engines.dsh` range that spans both, so both accessors
+// must produce the same inventory: a row that lists no tools on 0.3 would look
+// like a broken connection in the page.
+//
+
+/** Boot with a synthetic `tools` service of one exact shape. */
+async function bootWithTools(toolsService) {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpmp-tools-'));
+  const patchPath = join(dir, 'cordis.patch.yml');
+  writeFileSync(
+    patchPath,
+    [
+      'header: keep',
+      '- insert:',
+      '    - id: mcp-dbx',
+      '      name: "@deepseek-ai/dsh-mcp-client"',
+      '      config:',
+      '        transport: stdio',
+      '        serverName: dbx',
+      '        command: dbx-mcp',
+      '',
+    ].join('\n'),
+  );
+  const routes = [];
+  const ctx = {
+    get(name) {
+      if (name === 'tools') return toolsService;
+      if (name === 'loader') {
+        return {
+          entries: () => [
+            { options: { id: 'include', name: 'cordis:include', config: { path: join(dir, 'cordis.yml') } } },
+            {
+              options: { id: 'mcp-dbx', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'dbx' } },
+              fiber: { state: 2 },
+            },
+          ],
+        };
+      }
+      return undefined;
+    },
+    effect: (factory) => {
+      const dispose = factory();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    on: () => () => {},
+  };
+  plugin.apply(ctx);
+  const route = routes.find((entry) => entry.path === '/mcp-manager-plus');
+  assert.ok(route, 'the management route must be registered');
+  const req = {
+    method: 'GET',
+    url: '/mcp-manager-plus/servers?lang=zh',
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {},
+  };
+  let status = 0;
+  let payload = '';
+  await route.handler(req, {
+    writeHead(code) {
+      status = code;
+    },
+    end(text) {
+      payload = text ?? '';
+    },
+  });
+  return { status, body: JSON.parse(payload), dir };
+}
+
+/** Tool definitions as `tools.getAll()` returns them on the 0.3 line. */
+const TOOL_DEFINITIONS = [
+  { name: 'mcp__dbx__query', description: 'Run a query' },
+  { name: 'mcp__dbx__ping', description: 'Ping the server' },
+  { name: 'read', description: 'Not an MCP tool' },
+];
+
+test('tools.getAll() reports the same inventory as the legacy tools.schemas()', async () => {
+  const legacy = await bootWithTools({ schemas: () => TOOL_DEFINITIONS, getAll: undefined });
+  const current = await bootWithTools({ schemas: undefined, getAll: () => TOOL_DEFINITIONS });
+  try {
+    assert.equal(legacy.status, 200, 'the legacy accessor must still answer');
+    assert.equal(current.status, 200, 'the current accessor must answer too');
+    const rowOf = (body) => body.servers.find((server) => server.serverName === 'dbx');
+    const legacyRow = rowOf(legacy.body);
+    const currentRow = rowOf(current.body);
+    assert.ok(legacyRow, 'the configured server must be listed (legacy accessor)');
+    assert.ok(currentRow, 'the configured server must be listed (current accessor)');
+    assert.deepEqual(
+      currentRow.live.tools.map((tool) => tool.name),
+      ['ping', 'query'],
+      'tools.getAll() definitions must be attributed and named raw',
+    );
+    assert.deepEqual(
+      currentRow.live.tools,
+      legacyRow.live.tools,
+      'both accessors must produce one inventory, not two behaviours',
+    );
+    assert.equal(currentRow.live.toolCount, 2);
+  } finally {
+    rmSync(legacy.dir, { recursive: true, force: true });
+    rmSync(current.dir, { recursive: true, force: true });
+  }
+});
+
+test('a stranded tools.getAll() reports no tools and never fails the listing', async () => {
+  // `getAll()` throws whenever the viewing scope has no root registry selected,
+  // which happens transiently during startup. A listing must still answer.
+  const stranded = await bootWithTools({
+    getAll() {
+      throw new Error('the scope selects no root tool registry');
+    },
+  });
+  try {
+    assert.equal(stranded.status, 200, 'a throwing accessor must not fail the listing');
+    const row = stranded.body.servers.find((server) => server.serverName === 'dbx');
+    assert.ok(row, 'the configured server must still be listed');
+    assert.deepEqual(row.live.tools, [], 'no readable tools means an empty list, not an error');
+  } finally {
+    rmSync(stranded.dir, { recursive: true, force: true });
+  }
+});
+
+test('a tools service with neither accessor degrades to an empty inventory', async () => {
+  const barren = await bootWithTools({});
+  try {
+    assert.equal(barren.status, 200);
+    const row = barren.body.servers.find((server) => server.serverName === 'dbx');
+    assert.ok(row);
+    assert.deepEqual(row.live.tools, []);
+  } finally {
+    rmSync(barren.dir, { recursive: true, force: true });
+  }
+});
+
+//
+// ── cross-version bridge-status coverage ─────────────────────────────────────
+//
+// The bridge renamed its status reader from `connectionStatusOf` to
+// `connectionStatusIn` on the 0.3 line. Both names must be accepted, because
+// the plugin's declared range spans the rename; otherwise every row would
+// fall back to the unverified tool-count badge on a version that still has the
+// real status.
+//
+
+/** A bridge module exposing the reader under one exact name. */
+function statusFixture(exportName) {
+  return `export function ${exportName}(fiber) {
+    if (!fiber || !fiber.status) return undefined;
+    return {
+      current: () => fiber.status,
+      closure: () => ({ closeConfirmed: true }),
+      onChange: () => () => {},
+    };
+  }
+`;
+}
+
+/** Boot a row with a fiber carrying one bridge status and one override module. */
+async function bootWithStatus(exportName, status) {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpmp-status-'));
+  const fixture = join(dir, 'status-fixture.mjs');
+  writeFileSync(fixture, statusFixture(exportName));
+  const patchPath = join(dir, 'cordis.patch.yml');
+  writeFileSync(
+    patchPath,
+    [
+      'header: keep',
+      '- insert:',
+      '    - id: mcp-dbx',
+      '      name: "@deepseek-ai/dsh-mcp-client"',
+      '      config:',
+      '        transport: stdio',
+      '        serverName: dbx',
+      '        command: dbx-mcp',
+      '',
+    ].join('\n'),
+  );
+  const routes = [];
+  const ctx = {
+    get(name) {
+      if (name === 'loader') {
+        return {
+          entries: () => [
+            { options: { id: 'include', name: 'cordis:include', config: { path: join(dir, 'cordis.yml') } } },
+            {
+              options: { id: 'mcp-dbx', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'dbx' } },
+              fiber: { state: 2, status },
+            },
+          ],
+        };
+      }
+      return undefined;
+    },
+    effect: (factory) => {
+      const dispose = factory();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    on: () => () => {},
+  };
+  plugin.apply(ctx);
+  const route = routes.find((entry) => entry.path === '/mcp-manager-plus');
+  assert.ok(route);
+  const previous = process.env.DSH_MCP_MANAGER_STATUS_MODULE;
+  process.env.DSH_MCP_MANAGER_STATUS_MODULE = fixture;
+  const req = {
+    method: 'GET',
+    url: '/mcp-manager-plus/servers?lang=zh',
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {},
+  };
+  let responseCode = 0;
+  let payload = '';
+  try {
+    await route.handler(req, {
+      writeHead(code) {
+        responseCode = code;
+      },
+      end(text) {
+        payload = text ?? '';
+      },
+    });
+    return { status: responseCode, body: JSON.parse(payload), dir };
+  } finally {
+    if (previous === undefined) delete process.env.DSH_MCP_MANAGER_STATUS_MODULE;
+    else process.env.DSH_MCP_MANAGER_STATUS_MODULE = previous;
+  }
+}
+
+const FAILED_STATUS = { state: 'failed', reason: 'gave-up', attempt: 3, maxAttempts: 3 };
+
+test('the bridge reader is accepted under both its historical and its current name', async () => {
+  const historical = await bootWithStatus('connectionStatusOf', FAILED_STATUS);
+  const current = await bootWithStatus('connectionStatusIn', FAILED_STATUS);
+  try {
+    const rowOf = (body) => body.servers.find((server) => server.serverName === 'dbx');
+    assert.equal(historical.status, 200, 'the historical reader must still answer');
+    assert.equal(current.status, 200, 'the current reader must answer too');
+    for (const { label, body } of [{ label: 'historical', body: historical.body }, { label: 'current', body: current.body }]) {
+      const row = rowOf(body);
+      assert.ok(row, `the row must be listed (${label} reader)`);
+      assert.equal(row.live.connection?.state, 'failed', `${label} reader must project the bridge state`);
+      assert.equal(row.live.connection?.reason, 'gave-up');
+      assert.equal(row.live.connection?.attempt, 3);
+    }
+    assert.deepEqual(rowOf(current.body).live.connection, rowOf(historical.body).live.connection,
+      'both reader names must project the same connection snapshot');
+  } finally {
+    rmSync(historical.dir, { recursive: true, force: true });
+    rmSync(current.dir, { recursive: true, force: true });
+  }
+});
+
+test('a bridge module that exports neither name leaves the badge on the tool-count fallback', async () => {
+  // Neither name present: the row stays honest and says "unverified" instead
+  // of inventing a status.
+  const dir = mkdtempSync(join(tmpdir(), 'mcpmp-status-none-'));
+  const fixture = join(dir, 'status-fixture.mjs');
+  writeFileSync(fixture, 'export const note = "no status reader here";\n');
+  const patchPath = join(dir, 'cordis.patch.yml');
+  writeFileSync(
+    patchPath,
+    [
+      'header: keep',
+      '- insert:',
+      '    - id: mcp-dbx',
+      '      name: "@deepseek-ai/dsh-mcp-client"',
+      '      config:',
+      '        transport: stdio',
+      '        serverName: dbx',
+      '        command: dbx-mcp',
+      '',
+    ].join('\n'),
+  );
+  const routes = [];
+  const ctx = {
+    get(name) {
+      if (name === 'loader') {
+        return {
+          entries: () => [
+            { options: { id: 'include', name: 'cordis:include', config: { path: join(dir, 'cordis.yml') } } },
+            {
+              options: { id: 'mcp-dbx', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'dbx' } },
+              fiber: { state: 2 },
+            },
+          ],
+        };
+      }
+      return undefined;
+    },
+    effect: (factory) => {
+      const dispose = factory();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    on: () => () => {},
+  };
+  plugin.apply(ctx);
+  const route = routes.find((entry) => entry.path === '/mcp-manager-plus');
+  assert.ok(route);
+  const previous = process.env.DSH_MCP_MANAGER_STATUS_MODULE;
+  process.env.DSH_MCP_MANAGER_STATUS_MODULE = fixture;
+  const req = {
+    method: 'GET',
+    url: '/mcp-manager-plus/servers?lang=zh',
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {},
+  };
+  let status = 0;
+  let payload = '';
+  try {
+    await route.handler(req, {
+      writeHead(code) {
+        status = code;
+      },
+      end(text) {
+        payload = text ?? '';
+      },
+    });
+    assert.equal(status, 200);
+    const row = JSON.parse(payload).servers.find((server) => server.serverName === 'dbx');
+    assert.equal(row.live.connection?.state, 'unknown',
+      'a row with no readable bridge status must report unverified, not connected');
+  } finally {
+    if (previous === undefined) delete process.env.DSH_MCP_MANAGER_STATUS_MODULE;
+    else process.env.DSH_MCP_MANAGER_STATUS_MODULE = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

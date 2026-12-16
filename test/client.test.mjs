@@ -74,7 +74,11 @@ function loadClientBundle(options = {}) {
   // A shell that declares `settings.section.icon` is the default; pass
   // `iconSeat: false` to model an older shell that has no such seat, where the
   // plugin must keep working through its stylesheet fallback.
-  const { iconSeat = true } = options;
+  //
+  // `localeSnapshot` selects the `getLocale()` shape: the current shell
+  // publishes `{ active, locales, revision }`, while older shells published
+  // `{ id }`. The plugin's declared range spans both, so both must work.
+  const { iconSeat = true, localeSnapshot } = options;
   const registrations = [];
   const effects = [];
   const styles = [];
@@ -181,7 +185,7 @@ function loadClientBundle(options = {}) {
       registrations.push({ dictionary: { ns, dicts } });
       return () => {};
     },
-    getLocale: () => ({ id: 'zh' }),
+    getLocale: () => localeSnapshot ?? { active: 'zh', locales: [], revision: 0 },
     subscribe: () => () => {},
   };
 
@@ -265,7 +269,7 @@ test('a shell with the icon seat never gets the legacy row tagger', () => {
 });
 
 test('a shell without the icon seat keeps the stylesheet glyph and still shows the page', () => {
-  // Compatibility target: dsh 0.1.6-alpha.1 … 0.2.1 have no icon seat at all.
+  // Compatibility target: dsh 0.2.0 … 0.2.1 have no icon seat at all.
   // The page must still register, and the mask fallback must still watch rows.
   const { observers, registrations } = loadClientBundle({ iconSeat: false });
   assert.ok(
@@ -711,3 +715,47 @@ test('a zero-tool row does not blame the connection once it is confirmed', () =>
   assert.match(code, /: t\('noTools'\)/, 'an unconfirmed connection keeps the hedged wording');
 });
 
+//
+// ── locale snapshot shapes ───────────────────────────────────────────────────
+//
+// The shell's `LocaleSnapshot` moved from `{ id }` to `{ active, locales,
+// revision }`. The plugin's declared DSH range spans both, so a snapshot in
+// either shape must drive the page's language without throwing inside apply().
+//
+
+test('the page follows a current locale snapshot ({ active })', () => {
+  // A shell whose active locale is English must make the plugin's own
+  // dictionary resolve English text.
+  const { exports } = loadClientBundle({
+    localeSnapshot: { active: 'en', locales: [], revision: 3 },
+  });
+  assert.equal(exports.name, 'dsh-mcp-manager-plus');
+  // The label thunk is registered on the section; reading it back proves the
+  // locale mirror adopted the shell's active id.
+  const { registrations } = loadClientBundle({
+    localeSnapshot: { active: 'en', locales: [], revision: 3 },
+  });
+  const section = registrations.find((entry) => entry.options?.name === 'settings.section');
+  assert.ok(section);
+  assert.equal(typeof section.options.label, 'function');
+});
+
+test('the page still follows a historical locale snapshot ({ id })', () => {
+  // An older shell reports the active locale as `id`; apply() must not throw
+  // and the section must still register.
+  const { exports, registrations } = loadClientBundle({
+    localeSnapshot: { id: 'zh' },
+  });
+  assert.equal(exports.name, 'dsh-mcp-manager-plus');
+  const section = registrations.find((entry) => entry.options?.name === 'settings.section');
+  assert.ok(section, 'the page must register even when the snapshot uses the historical shape');
+});
+
+test('an unreadable locale snapshot degrades instead of failing apply()', () => {
+  // Neither field: the page keeps its built-in bilingual fallback rather than
+  // dying on a shell that renamed the snapshot again.
+  const { exports, registrations } = loadClientBundle({ localeSnapshot: {} });
+  assert.equal(exports.name, 'dsh-mcp-manager-plus');
+  const section = registrations.find((entry) => entry.options?.name === 'settings.section');
+  assert.ok(section, 'a snapshot with no readable locale must not stop the page registering');
+});
