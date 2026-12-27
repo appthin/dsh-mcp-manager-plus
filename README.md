@@ -38,7 +38,7 @@ MCP 服务器管理插件：在 DeepSeek Harness 设置界面的左侧边栏新�
 
 ## 安装说明
 
-**版本要求：** DSH >= 0.2.0（0.1.6-alpha.1 起不再支持；已在 0.2.0-rc.2、0.2.2-rc.1 与 0.3.0-rc.2 上测试）。DSH 自身依赖 Node.js >= 24.2.0 与 Git >= 2.31.0。
+**版本要求：** DSH >= 0.2.0（不设上限；0.1.6-alpha.1 起不再支持；已在 0.2.0-rc.2、0.2.2-rc.1、0.3.0-rc.2 与 0.4.0-rc.1 上测试）。DSH 自身依赖 Node.js >= 24.2.0 与 Git >= 2.31.0。
 
 ### 方式一：插件市场一键安装
 
@@ -110,17 +110,21 @@ MCP 服务器行会原样保留——它们是你的配置数据，不会被连�
 - **方头像**里是服务名的首字母，颜色由服务名决定，换一个名字换一种颜色，便于扫视；
 - **dbx ✓** 是服务名，后面那个勾表示已启用（连接已确认断开时不画这个勾，见下）；
 - 第二行依次是**连接状态**（已连接 / 连接中 / 重连中 / 等待中 / 连接失败 /
-  已断开 / 缺少凭据 / 可能未连接 / 卸载中 / 已停用）、**工具数**、以及
+  已断开 / 缺少凭据 / 等待授权 / 可能未连接 / 卸载中 / 已停用）、**工具数**、以及
   **项目绑定状态**（`全局可用` 或 `仅限 N 个项目`）。
   已绑定时这个标签的**文字**会变成绿色，鼠标悬停可直接看到绑定的目录；
 - 状态徽章读的是 **MCP 握手结果**，不是「插件条目挂载成功」。进程没起来、
   握手失败、鉴权失败都发生在条目加载之后，条目本身一直是 `active`，所以
   只按条目判断会出现「已连接 · 0 个工具」这种自相矛盾的行（
   [#6](https://github.com/appthin/dsh-mcp-manager-plus/issues/6)）。现在的取值顺序是：
-  1. 能读到 `dsh-mcp-client` 的连接状态就用它：`failed` → 连接失败、
+  1. dsh 0.4 起优先读 `mcpManager.list()` 的状态（管理器自己跟 `dsh-mcp-client`
+     子实例的握手结果，还带 `disabled`、加载失败、清理未完成等管理器状态）：
+     `failed` → 连接失败、`closed` → 已断开、`connecting` / `reconnecting` → 连接中 / 重连中、
+     `waiting-credentials` → 缺少凭据、`waiting-authorization` → 等待授权、`connected` → 已连接；
+  2. 读不到管理器时，能读到 `dsh-mcp-client` 的连接状态就用它：`failed` → 连接失败、
      `closed` → 已断开、`connecting` / `reconnecting` → 连接中 / 重连中、
      `waiting-credentials` → 缺少凭据、`connected` → 已连接；
-  2. 读不到时，**已启用、已挂载、但工具数为 0** 的行降级为「可能未连接」
+  3. 读不到时，**已启用、已挂载、但工具数为 0** 的行降级为「可能未连接」
      （黄点），不再声称已连接；有工具的行不加这个字段，因为工具已注册本身
      就证明握手成功过。
   失败原因（`spawn ENOENT` 之类）与重连进度写在徽章的悬停提示里。
@@ -200,7 +204,25 @@ MCP 服务器行会原样保留——它们是你的配置数据，不会被连�
 $DSH_HOME/profiles/<profile>/cordis.patch.yml
 ```
 
-新增一个 MCP 服务器就是向该文件追加一行 loader patch entry：
+新增一个 MCP 服务器就是向该文件追加一行 loader patch entry。
+
+dsh 0.4 起，MCP 服务器由 `@deepseek-ai/dsh-mcp-manager` 统一管理，服务器本身是
+一行独立的 `@deepseek-ai/dsh-mcp-manager/server`：
+
+```yaml
+- insert:
+    - id: mcp-server-github
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: github
+        transport: stdio
+        command: npx
+        args: ["-y", "@modelcontextprotocol/server-github"]
+        env:
+          GITHUB_TOKEN: "…"
+```
+
+更早的 dsh（没有 `mcpManager` 服务的版本）沿用 `@deepseek-ai/dsh-mcp-client` 行：
 
 ```yaml
 - insert:
@@ -214,6 +236,9 @@ $DSH_HOME/profiles/<profile>/cordis.patch.yml
         env:
           GITHUB_TOKEN: "…"
 ```
+
+升级到 0.4 后**已有的旧行保持原样**、仍被正常管理；在 0.4 上新建的服务器写为
+`dsh-mcp-manager/server` 行（`id: mcp-server-<name>`）。
 
 停用则是同级的 `disabled` 覆盖行：
 

@@ -1556,3 +1556,226 @@ test('a bridge module that exports neither name leaves the badge on the tool-cou
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+//
+// ── dsh 0.4: mcpManager-owned servers ────────────────────────────────────────
+//
+// On 0.4 a server is a `@deepseek-ai/dsh-mcp-manager/server` row (or an entry
+// in the manager's own `config.servers`), the manager owns the child
+// `dsh-mcp-client` instance, and its `list()`/`restart()` are the live surface.
+// The plugin must see those rows, read the manager's status, restart through
+// the manager, and mint a new row under the `dsh-mcp-manager/server` package.
+//
+
+/** Boot against a 0.4-shaped manager with one configured and one server-row entry. */
+async function bootWithManager(options = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpmp-manager04-'));
+  const patchPath = join(dir, 'cordis.patch.yml');
+  writeFileSync(
+    patchPath,
+    [
+      '# header: keep',
+      '- insert:',
+      '    - id: mcp-server-legacy',
+      '      name: "@deepseek-ai/dsh-mcp-manager/server"',
+      '      config:',
+      '        transport: stdio',
+      '        serverName: legacy',
+      '        command: legacy-mcp',
+      '',
+    ].join('\n'),
+  );
+  const calls = [];
+  const views = options.views ?? [
+    { name: 'legacy', configured: true, status: { state: 'connected', toolCount: 2, connectedAt: 1 } },
+    { name: 'other', configured: true, status: { state: 'disabled' } },
+  ];
+  const manager = {
+    list: () => views,
+    async restart(name) {
+      calls.push(name);
+    },
+  };
+  const routes = [];
+  const ctx = {
+    get(name) {
+      if (name === 'loader') {
+        return {
+          entries: () => [
+            {
+              options: { id: 'include', name: 'cordis:include', config: { path: join(dir, 'cordis.yml') } },
+              fiber: { state: 2 },
+              disabled: false,
+            },
+            {
+              options: { id: 'mcp-server-legacy', name: '@deepseek-ai/dsh-mcp-manager/server', config: { serverName: 'legacy' } },
+              fiber: { state: 2 },
+              disabled: false,
+            },
+            {
+              options: {
+                id: 'mcp-manager',
+                name: '@deepseek-ai/dsh-mcp-manager',
+                config: {
+                  servers: {
+                    legacy: { transport: 'stdio', serverName: 'legacy', command: 'legacy-mcp' },
+                    configured: { transport: 'stdio', command: 'configured-mcp', enabled: true },
+                  },
+                },
+              },
+              fiber: { state: 2 },
+              disabled: false,
+            },
+          ],
+        };
+      }
+      if (name === 'mcpManager') return manager;
+      if (name === 'tools') {
+        return {
+          schemas: () => [
+            { name: 'mcp__legacy__ping', description: 'Ping' },
+            { name: 'mcp__legacy__query', description: 'Query' },
+          ],
+          guard: () => () => {},
+        };
+      }
+      return undefined;
+    },
+    on: () => () => {},
+    effect(factory) {
+      const dispose = factory();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+  };
+  plugin.apply(ctx);
+  const route = routes.find((entry) => entry.path === '/mcp-manager-plus');
+  assert.ok(route);
+  async function request(method, path, body) {
+    const req = {
+      method,
+      url: `/mcp-manager-plus${path}`,
+      socket: { remoteAddress: '127.0.0.1' },
+      async *[Symbol.asyncIterator]() {
+        if (body !== undefined) yield Buffer.from(JSON.stringify(body));
+      },
+    };
+    let status = 0;
+    let payload = '';
+    await route.handler(req, {
+      writeHead(code) {
+        status = code;
+      },
+      end(text) {
+        payload = text ?? '';
+      },
+    });
+    return { status, body: payload === '' ? null : JSON.parse(payload) };
+  }
+  return {
+    dir,
+    patchPath,
+    request,
+    calls,
+    read: () => readFileSync(patchPath, 'utf8'),
+    dispose: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+test('a dsh-mcp-manager/server row is listed with the manager connection state', async () => {
+  const app = await bootWithManager();
+  try {
+    const { status, body } = await app.request('GET', '/servers');
+    assert.equal(status, 200);
+    const row = body.servers.find((server) => server.serverName === 'legacy');
+    assert.ok(row, 'a manager/server row must be listed');
+    assert.equal(row.id, 'mcp-server-legacy');
+    assert.equal(row.editable, true);
+    assert.equal(row.removable, true);
+    assert.equal(row.live.connection?.state, 'connected');
+    assert.equal(row.live.connection?.toolCount, 2);
+    assert.deepEqual(row.live.tools.map((tool) => tool.name), ['ping', 'query']);
+    assert.ok(row.enabled);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('saving a new server on 0.4 writes a dsh-mcp-manager/server row with a fresh id', async () => {
+  const app = await bootWithManager();
+  try {
+    const saved = await app.request('POST', '/save', {
+      serverName: 'manager',
+      transport: 'stdio',
+      command: 'mcp-server-manager',
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.equal(saved.body.action, 'created');
+    const text = app.read();
+    assert.match(text, /name: "@deepseek-ai\/dsh-mcp-manager\/server"/);
+    assert.match(text, /- id: mcp-server-manager/);
+    assert.doesNotMatch(text, /config:\n\s+enabled:/, 'the manager/server row schema refuses `enabled`');
+    assert.doesNotMatch(text, /name: "@deepseek-ai\/dsh-mcp-client"/);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('editing an existing legacy dsh-mcp-client row keeps its package', async () => {
+  const app = await bootWithManager();
+  try {
+    const saved = await app.request('POST', '/save', {
+      serverName: 'legacy',
+      originalName: 'legacy',
+      transport: 'stdio',
+      command: 'legacy-mcp-v2',
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const text = app.read();
+    assert.match(text, /name: "@deepseek-ai\/dsh-mcp-manager\/server"/, 'existing row keeps its original package');
+    assert.doesNotMatch(text, /name: "@deepseek-ai\/dsh-mcp-client"/);
+    assert.match(text, /legacy-mcp-v2/);
+    assert.equal((text.match(/serverName:/g) ?? []).length, 1);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('restart on 0.4 goes through mcpManager.restart(name)', async () => {
+  const app = await bootWithManager();
+  try {
+    const { status, body } = await app.request('POST', '/restart', { id: 'mcp-server-legacy' });
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.deepEqual(app.calls, ['legacy']);
+    assert.match(body.message, /已重启/u);
+  } finally {
+    app.dispose();
+  }
+});
+
+test('a manager-configured server with no row of its own is listed read-only', async () => {
+  const app = await bootWithManager({
+    views: [
+      { name: 'legacy', configured: true, status: { state: 'connected', toolCount: 2, connectedAt: 1 } },
+      { name: 'configured', configured: true, status: { state: 'connected', toolCount: 1, connectedAt: 1 } },
+    ],
+  });
+  try {
+    const listing = await app.request('GET', '/servers');
+    assert.equal(listing.status, 200);
+    const row = listing.body.servers.find((server) => server.serverName === 'configured');
+    assert.ok(row, 'a manager-configured server must be listed even with no loader row');
+    assert.equal(row.source, 'bundle');
+    assert.equal(row.editable, false);
+    assert.equal(row.removable, false);
+    assert.equal(row.live.connection?.state, 'connected');
+    assert.equal(row.transport, 'stdio');
+  } finally {
+    app.dispose();
+  }
+});

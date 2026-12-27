@@ -47,7 +47,7 @@ paste a whole replacement block, and renaming is just changing the name.
 
 ## Installation
 
-**Requirements:** DSH >= 0.2.0 (0.1.6-alpha.1 is no longer supported; tested on 0.2.0-rc.2, 0.2.2-rc.1 and 0.3.0-rc.2).
+**Requirements:** DSH >= 0.2.0 (no upper bound; 0.1.6-alpha.1 is no longer supported; tested on 0.2.0-rc.2, 0.2.2-rc.1, 0.3.0-rc.2 and 0.4.0-rc.1).
 DSH itself needs Node.js >= 24.2.0 and Git >= 2.31.0.
 
 ### Option 1: one-click install from the plugin market
@@ -132,8 +132,8 @@ bottom:
 - **dbx ✓** is the server name; the check means it is enabled (it is withheld
   while the connection is known to be down — see below);
 - the second line carries the **connection state** (Connected / Connecting /
-  Reconnecting / Pending / Failed / Disconnected / Missing credentials / May be
-  disconnected / Unloading / Disabled), the **tool count**, and the
+  Reconnecting / Pending / Failed / Disconnected / Missing credentials / Waiting
+  for authorization / May be disconnected / Unloading / Disabled), the **tool count**, and the
   **project-binding state** (`All projects`, or `Bound to N project(s)`). A bound
   row paints that chip's **text** green, and hovering it lists the bound
   directories;
@@ -143,11 +143,18 @@ bottom:
   row could claim "Connected · 0 tools"
   ([#6](https://github.com/appthin/dsh-mcp-manager-plus/issues/6)). The order is
   now:
-  1. use the connection state from `dsh-mcp-client` when it can be read:
+  1. on dsh 0.4+, prefer the state from `mcpManager.list()` (the manager follows
+     the `dsh-mcp-client` child instance's handshake and also carries manager
+     states such as `disabled`, failed load, and incomplete cleanup):
+     `failed` → Failed, `closed` → Disconnected, `connecting` / `reconnecting` →
+     Connecting / Reconnecting, `waiting-credentials` → Missing credentials,
+     `waiting-authorization` → Waiting for authorization, `connected` → Connected;
+  2. when there is no manager, use the connection state from `dsh-mcp-client`
+     when it can be read:
      `failed` → Failed, `closed` → Disconnected, `connecting` / `reconnecting` →
      Connecting / Reconnecting, `waiting-credentials` → Missing credentials,
      `connected` → Connected;
-  2. when it cannot be read, an **enabled, mounted row exposing zero tools**
+  3. when it cannot be read, an **enabled, mounted row exposing zero tools**
      degrades to "May be disconnected" (amber dot) instead of claiming a
      connection; a row with tools gets no such field, because registered tools
      already prove the handshake happened.
@@ -247,7 +254,26 @@ The plugin's single source of truth is the current profile's user patch layer:
 $DSH_HOME/profiles/<profile>/cordis.patch.yml
 ```
 
-Adding an MCP server appends one loader patch entry to that file:
+Adding an MCP server appends one loader patch entry to that file.
+
+On dsh 0.4, MCP servers are managed by `@deepseek-ai/dsh-mcp-manager`, and each
+server is its own `@deepseek-ai/dsh-mcp-manager/server` row:
+
+```yaml
+- insert:
+    - id: mcp-server-github
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: github
+        transport: stdio
+        command: npx
+        args: ["-y", "@modelcontextprotocol/server-github"]
+        env:
+          GITHUB_TOKEN: "…"
+```
+
+Older dsh releases (without an `mcpManager` service) keep using a
+`@deepseek-ai/dsh-mcp-client` row:
 
 ```yaml
 - insert:
@@ -261,6 +287,10 @@ Adding an MCP server appends one loader patch entry to that file:
         env:
           GITHUB_TOKEN: "…"
 ```
+
+After upgrading to 0.4, **existing legacy rows are left untouched and keep
+working**; new servers created on 0.4 are written as `dsh-mcp-manager/server`
+rows with an `mcp-server-<name>` id.
 
 Disabling writes a sibling override row instead:
 

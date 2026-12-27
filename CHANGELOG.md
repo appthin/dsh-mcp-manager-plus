@@ -5,6 +5,43 @@
 
 0.3.1 之前的开发发生在公开仓库建立之前，历史没有保留。
 
+## [0.5.4] - 2026-12-28
+
+### Fixed
+
+- **安装到 dsh 0.4 时被拒绝加载**：`engines.dsh` 与 `peerDependencies` 的上限止于
+  `<0.4.0-0`，所以 `0.4.0-rc.1` 的桌面版把插件判为 `incompatible-version`。现在两条
+  声明都改为 `>=0.2.0-0`（不设上限）：下限仍为 `0.2.0-0`，`0.4.0-rc.1` 及之后的版本
+  都能通过兼容门禁。
+- **dsh 0.4 的 MCP 服务器由 `mcpManager` 统一管理**：0.4 起 MCP 服务器是
+  `@deepseek-ai/dsh-mcp-manager/server` 独立行（或 `mcp-manager` 行的 `config.servers`
+  条目），由 `ctx.mcpManager` 挂载子 `dsh-mcp-client` 实例。插件此前只认
+  `@deepseek-ai/dsh-mcp-client` 行，0.4 上的服务器一个都列不出来：
+  - 读取补丁层与 `loader` 时同时识别两种行包；
+  - 读取 `mcpManager.list()` 的状态作为连接状态（含管理器特有的 `disabled`、
+    加载失败、清理未完成），并列出只存在于管理器 `config.servers` 的条目（只读）；
+  - 在 0.4 上新建服务器写为 `@deepseek-ai/dsh-mcp-manager/server` 行，id 用
+    `mcp-server-<name>`（避开 web-app bundle 已占用的 `mcp-manager` 行 id）；编辑已有
+    行时保持该行原有包名，旧 `dsh-mcp-client` 行升级后仍被正常管理；
+  - 重启优先走 `mcpManager.restart(name)`，没有管理器时仍用 loader 条目重启；
+  - 写入 `mcp-manager/server` 行时不再输出 `enabled` 字段（该行 schema 拒绝
+    `enabled`，停用走 `disabled` 覆盖）。
+
+### Added
+
+- 0.4 适配的回归用例 5 项（可运行的六套件共 153 项，另 `compose`/`live` 两套件依赖真实 profile 未计）：`mcp-manager/server` 行能被列出并带管理器
+  连接状态、新建写新包名与新 id、编辑旧行保持原包名、重启走 `mcpManager.restart`、
+  仅存在于管理器 `config.servers` 的条目以只读行列出。
+- 客户端状态映射补上管理器状态：`waiting-authorization` → 等待授权、`disabled` → 已停用、
+  失败原因 `load` → 插件加载失败、`cleanup` → 上一代连接清理未完成。
+
+### Changed
+
+- **版本要求放宽为「DSH >= 0.2.0，不设上限」**：README 与 README.en.md 移除 `< 0.4.0`
+  的上界，测试记录加入 0.4.0-rc.1，并补充 0.4 的服务器行格式说明。
+- 测试基线在 0.4.0-rc.1 桌面版上验证通过：`patch` 24、`yaml` 11、`import` 29、
+  `editjson` 8、`host` 49、`client` 32。
+
 ## [0.5.3] - 2026-12-16
 
 ### Fixed
@@ -318,6 +355,8 @@
   JSON 编辑、宿主路由、bundle 加载、profile 组合与真实 profile 只读验证；
   另附 e2e 导入、往返校验、图标预览等辅助脚本
 
+[0.5.4]: https://github.com/appthin/dsh-mcp-manager-plus/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/appthin/dsh-mcp-manager-plus/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/appthin/dsh-mcp-manager-plus/compare/v0.5.0...v0.5.2
 [0.5.0]: https://github.com/appthin/dsh-mcp-manager-plus/compare/v0.4.5...v0.5.0
 [0.4.5]: https://github.com/appthin/dsh-mcp-manager-plus/compare/v0.4.4...v0.4.5
